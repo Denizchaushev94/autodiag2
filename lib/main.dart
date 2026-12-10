@@ -236,7 +236,17 @@ class Elm {
     for (final c in ['ATE0', 'ATL0', 'ATS0', 'ATH0', 'ATSP0']) {
       await send(c, ms: 1500);
     }
-    await send('0100', ms: 10000);
+    // Търсенето на протокол може да отнеме време (SEARCHING… / UNABLE TO CONNECT)
+    final t0 = DateTime.now();
+    while (true) {
+      final r = (await send('0100', ms: 10000)).toUpperCase().replaceAll(RegExp(r'[^0-9A-Z]'), '');
+      if (r.contains('4100')) break;
+      if (DateTime.now().difference(t0).inSeconds >= 15) {
+        logAdd('protocol not found after retries (0100)');
+        break;
+      }
+      await Future.delayed(const Duration(seconds: 1));
+    }
   }
 
   void _onData(List<int> v) {
@@ -349,26 +359,54 @@ Set<int>? supported;
 final connected = ValueNotifier<bool>(false);
 final lastCodes = ValueNotifier<List<String>?>(null);
 
+String saeCode(int hi, int lo) =>
+    '${'PCBU'[hi >> 6]}${(hi >> 4) & 3}${(hi & 15).toRadixString(16)}${lo.toRadixString(16).padLeft(2, '0')}'.toUpperCase();
+
+// Всеки модул (ECU) отговаря отделно, затова всеки отговор се разчита поотделно.
 List<String> parseDtc(String raw, [String hdr = '43']) {
-  final sb = StringBuffer();
-  for (var line in raw.toUpperCase().split(RegExp(r'[\r\n]+'))) {
-    line = line.replaceAll(' ', '').replaceFirst(RegExp(r'^[0-9A-F]:'), '');
-    if (line.isEmpty || line.length == 3 || !RegExp(r'^[0-9A-F]+$').hasMatch(line)) continue;
-    sb.write(line);
+  final msgs = <String>[];
+  StringBuffer? multi;
+  var mlen = 0;
+  void flush() {
+    final m = multi;
+    if (m == null) return;
+    final s = m.toString();
+    msgs.add(mlen > 0 && s.length > mlen * 2 ? s.substring(0, mlen * 2) : s);
+    multi = null;
+    mlen = 0;
   }
-  final h = sb.toString();
-  if (h.startsWith('7F')) return [];
-  final i = h.indexOf(hdr);
-  if (i < 0) return [];
-  var d = h.substring(i + 2);
-  if (d.length % 4 == 2) d = d.substring(2); // CAN: първият байт е брой грешки
-  const kinds = 'PCBU';
+  for (var line in raw.toUpperCase().split(RegExp(r'[\r\n]+'))) {
+    line = line.replaceAll(' ', '');
+    if (line.isEmpty) continue;
+    if (RegExp(r'^[0-9A-F]:').hasMatch(line)) {
+      final m = multi ?? StringBuffer();
+      multi = m;
+      m.write(line.substring(2));
+      continue;
+    }
+    if (!RegExp(r'^[0-9A-F]+$').hasMatch(line)) continue;
+    if (line.length == 3) {
+      // начало на дълъг отговор: брой байтове
+      flush();
+      multi = StringBuffer();
+      mlen = int.parse(line, radix: 16);
+      continue;
+    }
+    flush();
+    msgs.add(line);
+  }
+  flush();
   final out = <String>[];
-  for (var k = 0; k + 4 <= d.length; k += 4) {
-    final hi = int.parse(d.substring(k, k + 2), radix: 16);
-    final lo = int.parse(d.substring(k + 2, k + 4), radix: 16);
-    if (hi == 0 && lo == 0) continue;
-    out.add('${kinds[hi >> 6]}${(hi >> 4) & 3}${(hi & 15).toRadixString(16)}${lo.toRadixString(16).padLeft(2, '0')}'.toUpperCase());
+  for (final h in msgs) {
+    if (!h.startsWith(hdr)) continue;
+    var d = h.substring(2);
+    if (d.length % 4 == 2) d = d.substring(2); // CAN: първият байт е брой грешки
+    for (var k = 0; k + 4 <= d.length; k += 4) {
+      final hi = int.parse(d.substring(k, k + 2), radix: 16);
+      final lo = int.parse(d.substring(k + 2, k + 4), radix: 16);
+      if (hi == 0 && lo == 0) continue;
+      out.add(saeCode(hi, lo));
+    }
   }
   return out.toSet().toList();
 }
@@ -701,6 +739,12 @@ class _ScanTabState extends State<ScanTab> {
           ] else ...[
             ListTile(leading: const Icon(Icons.check_circle, color: kGreen), title: Text('${t('connected')}: ${elm?.name ?? ''}')),
             FilledButton.icon(onPressed: busy ? null : readCodes, icon: const Icon(Icons.search), label: Text(t('read'))),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: busy ? null : () => Navigator.push(context, MaterialPageRoute(builder: (_) => ModulesPage())),
+              icon: const Icon(Icons.memory),
+              label: Text(tr('Модули (експериментално)', 'Modules (experimental)')),
+            ),
             TextButton(
               onPressed: () async { await elm?.close(); elm = null; supported = null; stored = null; pending = null; perm = null; connected.value = false; },
               child: Text(t('disconnect')),
@@ -897,7 +941,7 @@ class HistTab extends StatelessWidget {
 }
 
 // ---------- За приложението ----------
-const kVersion = '0.3.3';
+const kVersion = '0.3.5';
 const kContact = 'support@example.com'; // СМЕНЕТЕ с вашия имейл за контакт
 
 const _T = <String, List<String>>{
@@ -910,8 +954,8 @@ const _T = <String, List<String>>{
     'The app is intended for information and general understanding of diagnostic codes. Descriptions and recommendations are indicative and do not replace inspection by a qualified mechanic.\n\nDo not drive the vehicle when safety warnings are present. Do not use your phone while driving.\n\nThe app is provided "as is" without warranties. The author is not liable for damage caused by its use.\n\nUse the app only on your own vehicle or with the owner permission.',
   ],
   'supported': [
-    'Автомобили с OBD-II (EOBD) порт: бензинови от 2001 г. и дизелови от 2004 г. насам.\n\nАдаптери: с Bluetooth LE (например Veepeak OBDCheck BLE). Адаптери с класически Bluetooth не се поддържат.\n\nПриложението чете общите двигателни грешки и стандартни показания на живо. Функции, специфични за марка (ABS, въздушни възглавници, скоростна кутия, кодиране), не се поддържат.',
-    'Vehicles with an OBD-II (EOBD) port: petrol from 2001 and diesel from 2004 onwards.\n\nAdapters: Bluetooth LE (for example Veepeak OBDCheck BLE). Classic Bluetooth adapters are not supported.\n\nThe app reads generic engine fault codes and standard live data. Manufacturer-specific functions (ABS, airbags, transmission, coding) are not supported.',
+    'Автомобили с OBD-II (EOBD) порт: бензинови от 2001 г. и дизелови от 2004 г. насам.\n\nАдаптери: с Bluetooth LE (например Veepeak OBDCheck BLE). Адаптери с класически Bluetooth не се поддържат.\n\nПриложението чете общите двигателни грешки и стандартни показания на живо. Експериментално може да пита и отделните модули за грешки (по CAN, включително BMW и MINI с D-CAN), само за четене. Описанията на кодовете на производителите още не са добавени. Изтриване на грешки от модулите, кодиране и адаптации не се поддържат.',
+    'Vehicles with an OBD-II (EOBD) port: petrol from 2001 and diesel from 2004 onwards.\n\nAdapters: Bluetooth LE (for example Veepeak OBDCheck BLE). Classic Bluetooth adapters are not supported.\n\nThe app reads generic engine fault codes and standard live data. As an experiment it can also ask individual modules for fault codes (over CAN, including BMW and MINI with D-CAN), read only. Descriptions of manufacturer codes are not added yet. Clearing module faults, coding and adaptations are not supported.',
   ],
 };
 
@@ -1262,6 +1306,429 @@ class _CarFormState extends State<CarForm> {
           FilledButton(onPressed: save, child: Text(t('save'))),
         ]),
       );
+}
+
+
+// ---------- Модули (експериментално, само четене) ----------
+// Пита модулите за грешки със стандартните диагностични услуги:
+//   UDS (ISO 14229) $19 02 ReadDTCInformation и KWP2000 $18 ReadDTCByStatus.
+// Нищо не се изтрива, записва или кодира.
+// BMW/MINI (D-CAN): тестерът изпраща от 0x6F1, първият байт е адресът на модула,
+// модулът отговаря от 0x600 + адрес (разширено адресиране, ATCEA).
+String tr(String bg, String en) => lang.value == 'bg' ? bg : en;
+String hx(int v, int w) => v.toRadixString(16).toUpperCase().padLeft(w, '0');
+
+class ModDtc {
+  final String code; // суров код, напр. 4522 (KWP) или 801C90 (UDS)
+  final String? sae; // P0171-00, ако кодът е в стандартен формат
+  final int status;
+  final bool uds;
+  ModDtc(this.code, this.sae, this.status, this.uds);
+}
+
+class ModResult {
+  final String addr, name, proto;
+  final List<ModDtc> dtcs;
+  final String? note;
+  ModResult(this.addr, this.name, this.proto, this.dtcs, [this.note]);
+}
+
+// Сглобява ISO-TP съобщенията от суровите CAN кадри (при ATH1 и ATS1).
+Map<String, List<List<int>>> isoTp(String raw, {bool ext29 = false, bool cea = false}) {
+  final out = <String, List<List<int>>>{};
+  final pend = <String, List<int>>{};
+  final need = <String, int>{};
+  final hn = ext29 ? 4 : 1;
+  final hexTok = RegExp(r'^[0-9A-F]+$');
+  for (final line in raw.toUpperCase().split(RegExp(r'[\r\n]+'))) {
+    final tk = line.trim().split(RegExp(r'\s+')).where((x) => x.isNotEmpty).toList();
+    if (tk.length < hn + 2) continue;
+    if (!tk.every((x) => hexTok.hasMatch(x))) continue;
+    final hdr = tk.sublist(0, hn).join();
+    final b = <int>[];
+    var bad = false;
+    for (final x in tk.sublist(hn)) {
+      if (x.length != 2) { bad = true; break; }
+      b.add(int.parse(x, radix: 16));
+    }
+    if (bad) continue;
+    final i = cea ? 1 : 0; // при разширено адресиране първият байт е адрес
+    if (b.length <= i) continue;
+    final pci = b[i];
+    final type = pci >> 4;
+    if (type == 0) {
+      final n = pci & 15;
+      if (n == 0 || b.length < i + 1 + n) continue;
+      (out[hdr] ??= []).add(b.sublist(i + 1, i + 1 + n));
+    } else if (type == 1) {
+      if (b.length < i + 2) continue;
+      need[hdr] = ((pci & 15) << 8) | b[i + 1];
+      pend[hdr] = b.sublist(i + 2);
+    } else if (type == 2) {
+      final p = pend[hdr];
+      final n = need[hdr];
+      if (p == null || n == null) continue;
+      p.addAll(b.sublist(i + 1));
+      if (p.length >= n) {
+        (out[hdr] ??= []).add(p.sublist(0, n));
+        pend.remove(hdr);
+        need.remove(hdr);
+      }
+    }
+  }
+  for (final e in pend.entries) {
+    if (e.value.isNotEmpty) (out[e.key] ??= []).add(e.value); // незавършено съобщение
+  }
+  return out;
+}
+
+List<ModDtc>? parseModDtc(List<int> m, {required bool sae}) {
+  if (m.length >= 3 && m[0] == 0x59 && m[1] == 0x02) {
+    final l = <ModDtc>[];
+    for (var k = 3; k + 4 <= m.length; k += 4) {
+      final st = m[k + 3];
+      if (m[k] == 0 && m[k + 1] == 0 && m[k + 2] == 0) continue;
+      if ((st & 0x2F) == 0) continue;
+      final raw = hx((m[k] << 16) | (m[k + 1] << 8) | m[k + 2], 6);
+      l.add(ModDtc(raw, sae ? '${saeCode(m[k], m[k + 1])}-${hx(m[k + 2], 2)}' : null, st, true));
+    }
+    return l;
+  }
+  if (m.length >= 2 && m[0] == 0x58) {
+    final l = <ModDtc>[];
+    for (var k = 2; k + 3 <= m.length; k += 3) {
+      if (m[k] == 0 && m[k + 1] == 0) continue;
+      l.add(ModDtc(hx((m[k] << 8) | m[k + 1], 4), sae ? saeCode(m[k], m[k + 1]) : null, m[k + 2], false));
+    }
+    return l;
+  }
+  return null;
+}
+
+String modStatus(ModDtc d) {
+  final raw = '0x${hx(d.status, 2)}';
+  if (!d.uds) return tr('Статус $raw', 'Status $raw');
+  final l = <String>[];
+  if ((d.status & 0x01) != 0) l.add(tr('активна сега', 'active now'));
+  if ((d.status & 0x08) != 0) l.add(tr('потвърдена', 'confirmed'));
+  if ((d.status & 0x04) != 0) l.add(tr('чакаща', 'pending'));
+  if ((d.status & 0x80) != 0) l.add(tr('пали лампа', 'warning lamp'));
+  if (l.isEmpty) l.add(tr('в историята', 'in history'));
+  return '${l.join(', ')} ($raw)';
+}
+
+class _Tgt {
+  final String addr, name;
+  final List<String> setup, reqs;
+  final bool ext29, cea, sae;
+  _Tgt(this.addr, this.name, this.setup, this.reqs, {this.ext29 = false, this.cea = false, this.sae = true});
+}
+
+class ModScanner {
+  final Elm e;
+  final void Function() changed;
+  bool stop = false;
+  double progress = 0;
+  String step = '';
+  String? error;
+  final results = <ModResult>[];
+  ModScanner(this.e, this.changed);
+
+  static bool _isPending(List<int> m) => m.length >= 3 && m[0] == 0x7F && m[2] == 0x78;
+
+  List<int>? _pick(Map<String, List<List<int>>> msgs) {
+    List<int>? r;
+    for (final l in msgs.values) {
+      for (final m in l) {
+        if (!_isPending(m)) r = m;
+      }
+    }
+    return r;
+  }
+
+  Future<ModResult?> _ask(_Tgt t) async {
+    String? note;
+    var answered = false;
+    for (var q = 0; q < t.reqs.length; q++) {
+      if (stop) return null;
+      final req = t.reqs[q];
+      var msgs = isoTp(await e.send(req, ms: 4000), ext29: t.ext29, cea: t.cea);
+      if (_pick(msgs) == null && msgs.values.any((l) => l.any(_isPending))) {
+        // модулът каза „изчакайте“: питаме отново с по-дълго чакане
+        await e.send('ATSTFF', ms: 1500);
+        msgs = isoTp(await e.send(req, ms: 8000), ext29: t.ext29, cea: t.cea);
+        await e.send('ATST32', ms: 1500);
+      }
+      if (msgs.isEmpty) {
+        if (q == 0) return null; // никой не отговаря на този адрес
+        continue;
+      }
+      answered = true;
+      final m = _pick(msgs);
+      if (m == null) {
+        note = tr('не отговори навреме', 'did not answer in time');
+        continue;
+      }
+      final d = parseModDtc(m, sae: t.sae);
+      if (d != null) {
+        final p = m[0] == 0x59 ? 'UDS' : 'KWP2000';
+        logAdd('MOD ${t.addr} $p dtc=[${d.map((x) => '${x.code}/${hx(x.status, 2)}').join(' ')}]');
+        return ModResult(t.addr, t.name, p, d);
+      }
+      note = (m[0] == 0x7F && m.length >= 3)
+          ? tr('отказ, код 0x${hx(m[2], 2)}', 'refused, code 0x${hx(m[2], 2)}')
+          : tr('непознат отговор', 'unknown reply');
+    }
+    if (!answered) return null;
+    logAdd('MOD ${t.addr} answered, no DTC list: $note');
+    return ModResult(t.addr, t.name, '', [], note);
+  }
+
+  Future<void> run({required bool bmw}) async {
+    results.clear();
+    stop = false;
+    error = null;
+    progress = 0;
+    step = tr('Проверка на протокола…', 'Checking the protocol…');
+    changed();
+    final dp = (await e.send('ATDPN', ms: 2000)).toUpperCase().replaceAll(RegExp(r'[^0-9A-F]'), '');
+    final proto = dp.isEmpty ? '' : dp[dp.length - 1];
+    logAdd('module scan: protocol=$proto bmw=$bmw');
+    if (proto.isEmpty || !'6789'.contains(proto)) {
+      error = tr('Колата не използва CAN протокол (обикновено коли преди около 2008 г.). Четенето на модули засега работи само по CAN.',
+          'The car does not use a CAN protocol (usually cars before about 2008). Module reading currently works only over CAN.');
+      return;
+    }
+    final ext29 = proto == '7' || proto == '9';
+    String m(int a) => tr('Модул', 'Module');
+    final tg = <_Tgt>[];
+    const genReqs = ['19022F', '1802FF00'];
+    if (!ext29) {
+      for (var i = 0; i < 8; i++) {
+        final tx = 0x7E0 + i;
+        final name = i == 0
+            ? tr('Двигател (обикновено)', 'Engine (usually)')
+            : (i == 1 ? tr('Скоростна кутия (обикновено)', 'Gearbox (usually)') : '${m(i)} ${hx(tx, 3)}');
+        tg.add(_Tgt(hx(tx, 3), name, ['ATSH${hx(tx, 3)}', 'ATCRA${hx(tx + 8, 3)}'], genReqs));
+      }
+    } else {
+      for (var a = 0; a < 256; a++) {
+        if (a == 0xF1) continue;
+        final name = a == 0x10
+            ? tr('Двигател (обикновено)', 'Engine (usually)')
+            : (a == 0x18 ? tr('Скоростна кутия (обикновено)', 'Gearbox (usually)') : '${m(a)} 0x${hx(a, 2)}');
+        tg.add(_Tgt('18DA${hx(a, 2)}F1', name, [if (a == 0) 'ATCP18', 'ATSHDA${hx(a, 2)}F1', 'ATCRA18DAF1${hx(a, 2)}'], genReqs, ext29: true));
+      }
+    }
+    if (bmw && !ext29) {
+      for (var a = 0; a <= 0xDE; a++) {
+        final name = a == 0x12
+            ? tr('Двигател (DME/DDE)', 'Engine (DME/DDE)')
+            : (a == 0x29 ? tr('Стабилност (DSC)', 'Stability control (DSC)') : '${m(a)} BMW 0x${hx(a, 2)}');
+        tg.add(_Tgt(
+          'BMW 0x${hx(a, 2)}',
+          name,
+          [if (a == 0) ...['ATSH6F1', 'ATFCSH6F1', 'ATFCSM1'], 'ATCEA${hx(a, 2)}', 'ATCRA${hx(0x600 + a, 3)}', 'ATFCSD${hx(a, 2)}300000'],
+          ['1802FFFF', '19022F'],
+          cea: true,
+          sae: false,
+        ));
+      }
+    }
+    try {
+      for (final c in ['ATH1', 'ATS1', 'ATCAF1', 'ATAT0', 'ATST32']) {
+        await e.send(c, ms: 1500);
+      }
+      outer:
+      for (var i = 0; i < tg.length; i++) {
+        if (stop) break;
+        final t = tg[i];
+        progress = i / tg.length;
+        step = tr('Проверка: ${t.addr}  (${i + 1} от ${tg.length})', 'Checking: ${t.addr}  (${i + 1} of ${tg.length})');
+        changed();
+        for (final c in t.setup) {
+          final r = await e.send(c, ms: 1500);
+          if (r.contains('?')) {
+            error = tr('Адаптерът не поддържа командата $c, нужна за това сканиране. Резултатът е непълен.',
+                'The adapter does not support the command $c needed for this scan. The result is incomplete.');
+            logAdd('adapter does not support $c');
+            break outer;
+          }
+        }
+        final r = await _ask(t);
+        if (r != null) {
+          results.add(r);
+          changed();
+        }
+      }
+    } finally {
+      step = tr('Връщане към нормален режим…', 'Restoring normal mode…');
+      changed();
+      for (final c in ['ATD', 'ATE0', 'ATL0', 'ATS0', 'ATH0', 'ATSP$proto']) {
+        await e.send(c, ms: 2000);
+      }
+      await e.send('0100', ms: 10000);
+      logAdd('module scan done: ${results.length} modules answered${stop ? ' (stopped)' : ''}');
+      progress = 1;
+      step = '';
+      changed();
+    }
+  }
+}
+
+class ModulesPage extends StatefulWidget {
+  ModulesPage({super.key});
+  @override
+  State<ModulesPage> createState() => _ModulesPageState();
+}
+
+class _ModulesPageState extends State<ModulesPage> {
+  late bool bmw = const ['BMW', 'Mini'].contains(currentCar()?.make);
+  ModScanner? sc;
+  bool busy = false;
+  bool done = false;
+  String err = '';
+
+  Future<void> start() async {
+    final e = elm;
+    if (e == null) return;
+    final s = ModScanner(e, () {
+      if (mounted) setState(() {});
+    });
+    setState(() {
+      sc = s;
+      busy = true;
+      done = false;
+      err = '';
+    });
+    try {
+      if (e.demo) {
+        await Future.delayed(const Duration(seconds: 1));
+        s.results.addAll([
+          ModResult('7E0', tr('Двигател (обикновено)', 'Engine (usually)'), 'UDS', [ModDtc('017100', 'P0171-00', 0x09, true)]),
+          ModResult('7E1', tr('Скоростна кутия (обикновено)', 'Gearbox (usually)'), 'UDS', []),
+          ModResult('BMW 0x40', '${tr('Модул', 'Module')} BMW 0x40', 'KWP2000', [ModDtc('A0A7', null, 0x24, false)]),
+        ]);
+      } else {
+        await s.run(bmw: bmw);
+      }
+      err = s.error ?? '';
+    } catch (x) {
+      logAdd('module scan error: $x');
+      err = '${t('error')}: $x';
+    }
+    if (mounted) {
+      setState(() {
+        busy = false;
+        done = true;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    sc?.stop = true;
+    super.dispose();
+  }
+
+  String _desc(ModDtc d) {
+    final s = d.sae;
+    if (s == null) return tr('Код на производителя. Описание за него още няма.', 'Manufacturer code. No description yet.');
+    return dtcInfo(s.split('-').first)[0];
+  }
+
+  Widget _card(BuildContext c, ModResult r) => Card(
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(r.name, style: Theme.of(c).textTheme.titleMedium),
+            Text('${r.addr}${r.proto.isNotEmpty ? ' · ${r.proto}' : ''}', style: Theme.of(c).textTheme.bodySmall),
+            if (r.note != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text('${tr('Модулът отговаря, но грешките не се разчетоха', 'The module answers, but its faults could not be read')}: ${r.note}'),
+              ),
+            if (r.note == null && r.dtcs.isEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Row(children: [const Icon(Icons.check_circle, color: kGreen, size: 18), const SizedBox(width: 6), Text(tr('Няма грешки', 'No faults'))]),
+              ),
+            for (final d in r.dtcs)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                isThreeLine: true,
+                leading: Icon(Icons.warning_amber, color: (d.uds && (d.status & 0x09) == 0) ? Colors.blueGrey : Colors.orange),
+                title: Text(d.sae != null ? '${d.sae}  (${d.code})' : d.code),
+                subtitle: Text('${modStatus(d)}\n${_desc(d)}'),
+                onTap: d.sae == null ? null : () => Navigator.push(c, MaterialPageRoute(builder: (_) => CodePage(d.sae!.split('-').first))),
+              ),
+          ]),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext c) {
+    final s = sc;
+    final res = s?.results ?? <ModResult>[];
+    return PopScope(
+      canPop: !busy,
+      child: Scaffold(
+        appBar: AppBar(title: Text(tr('Модули (експериментално)', 'Modules (experimental)'))),
+        body: ListView(padding: const EdgeInsets.all(16), children: [
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Text(tr(
+                'Приложението пита модулите на колата (двигател, скоростна кутия и други) за грешки. Само чете: нищо не се изтрива и не се променя.\n\nВключете запалването. Сканирането отнема от няколко секунди до около 3 минути. Не всички коли и адаптери го поддържат. Всички команди се записват в техническия журнал.',
+                'The app asks the car modules (engine, gearbox and others) for fault codes. Read only: nothing is cleared or changed.\n\nTurn the ignition on. The scan takes from a few seconds to about 3 minutes. Not all cars and adapters support it. All commands are written to the technical log.',
+              )),
+            ),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: bmw,
+            onChanged: busy ? null : (v) => setState(() => bmw = v),
+            title: Text(tr('Адресиране за BMW / MINI', 'BMW / MINI addressing')),
+            subtitle: Text(tr('За BMW и MINI с D-CAN (около 2007 г. и по-нови). Сканирането е по-бавно.', 'For BMW and MINI with D-CAN (about 2007 and newer). The scan is slower.')),
+          ),
+          const SizedBox(height: 8),
+          if (!busy)
+            FilledButton.icon(
+              onPressed: elm == null ? null : start,
+              icon: const Icon(Icons.manage_search),
+              label: Text(tr('Сканирай модулите', 'Scan modules')),
+            ),
+          if (busy) ...[
+            LinearProgressIndicator(value: s == null || s.progress <= 0 ? null : s.progress),
+            const SizedBox(height: 8),
+            Text(s?.step ?? ''),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () {
+                sc?.stop = true;
+              },
+              icon: const Icon(Icons.stop),
+              label: Text(tr('Спри', 'Stop')),
+            ),
+          ],
+          if (err.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 12), child: Text(err, style: const TextStyle(color: Colors.orange))),
+          if (done && res.isEmpty && err.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Text(tr('Нито един модул не отговори. Копирайте техническия журнал и го изпратете за проверка.', 'No module answered. Copy the technical log and send it for review.')),
+            ),
+          if (res.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 16, bottom: 4),
+              child: Text(tr('Отговориха модули: ${res.length}', 'Modules that answered: ${res.length}'), style: Theme.of(c).textTheme.titleMedium),
+            ),
+          for (final r in res) _card(c, r),
+          const SizedBox(height: 16),
+          Text(t('warn'), style: Theme.of(c).textTheme.bodySmall),
+        ]),
+      ),
+    );
+  }
 }
 
 
