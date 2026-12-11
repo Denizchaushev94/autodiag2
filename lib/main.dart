@@ -941,7 +941,7 @@ class HistTab extends StatelessWidget {
 }
 
 // ---------- За приложението ----------
-const kVersion = '0.3.5';
+const kVersion = '0.3.6';
 const kContact = 'support@example.com'; // СМЕНЕТЕ с вашия имейл за контакт
 
 const _T = <String, List<String>>{
@@ -1528,7 +1528,8 @@ class ModScanner {
         tg.add(_Tgt(
           'BMW 0x${hx(a, 2)}',
           name,
-          [if (a == 0) ...['ATSH6F1', 'ATFCSH6F1', 'ATFCSM1'], 'ATCEA${hx(a, 2)}', 'ATCRA${hx(0x600 + a, 3)}', 'ATFCSD${hx(a, 2)}300000'],
+          // ATFCSM1 се приема едва след като са зададени FCSH и FCSD
+          [if (a == 0) ...['ATSH6F1', 'ATFCSH6F1'], 'ATCEA${hx(a, 2)}', 'ATCRA${hx(0x600 + a, 3)}', 'ATFCSD${hx(a, 2)}300000', if (a == 0) 'ATFCSM1'],
           ['1802FFFF', '19022F'],
           cea: true,
           sae: false,
@@ -1548,6 +1549,11 @@ class ModScanner {
         changed();
         for (final c in t.setup) {
           final r = await e.send(c, ms: 1500);
+          if (r.contains('?') && c == 'ATFCSM1') {
+            // без него се четат само кратките отговори (до 1 грешка на модул)
+            logAdd('warning: adapter rejected ATFCSM1, long replies may fail');
+            continue;
+          }
           if (r.contains('?')) {
             error = tr('Адаптерът не поддържа командата $c, нужна за това сканиране. Резултатът е непълен.',
                 'The adapter does not support the command $c needed for this scan. The result is incomplete.');
